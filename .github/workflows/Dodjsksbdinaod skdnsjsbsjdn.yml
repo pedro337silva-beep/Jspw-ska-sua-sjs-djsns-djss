@@ -1,0 +1,198 @@
+
+name: Windows RDP via Tailscale
+
+on:
+  workflow_dispatch:
+    inputs:
+      runtime_minutes:
+        description: "Tempo de execução em minutos"
+        required: true
+        default: "60"
+        type: string
+
+jobs:
+  rdp:
+    runs-on: windows-11-arm
+    timeout-minutes: 360
+
+    steps:
+      - name: Configurar acesso RDP
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $password = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+
+          if (-not (Get-LocalUser -Name "Bullet" -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name "Bullet" -Password $password -PasswordNeverExpires
+          } else {
+            Set-LocalUser -Name "Bullet" -Password $password
+          }
+
+          Add-LocalGroupMember -Group "Administrators" -Member "Bullet" -ErrorAction SilentlyContinue
+
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0
+
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+          Set-Service -Name TermService -StartupType Automatic
+          Start-Service -Name TermService
+
+          Write-Host "RDP configurado."
+
+      - name: Instalar Tailscale
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\tailscale-installer.msi"
+
+          Invoke-WebRequest `
+            "https://pkgs.tailscale.com/stable/tailscale-setup-latest-arm64.msi" `
+            -OutFile $installer
+
+          $process = Start-Process msiexec.exe `
+            -ArgumentList "/i `"$installer`" /quiet /norestart" `
+            -Wait -PassThru
+
+          if ($process.ExitCode -notin @(0, 3010)) {
+            throw "Falha na instalação do Tailscale: $($process.ExitCode)"
+          }
+
+          Start-Sleep -Seconds 5
+
+      - name: Conectar e diagnosticar Tailscale
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          $cli = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+            throw "TS_AUTHKEY não configurada."
+          }
+
+          Write-Host "=== SERVIÇO ==="
+          Get-Service Tailscale | Format-List Name, Status, StartType
+
+          Write-Host "=== CONECTANDO ==="
+
+          Start-Service Tailscale
+
+          & $cli up --authkey=$env:TS_AUTHKEY --hostname=bullet
+
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Aviso: comando tailscale up retornou $LASTEXITCODE"
+          }
+
+          Write-Host "=== AGUARDANDO BACKEND (60 SEGUNDOS) ==="
+
+          $connected = $false
+          $ip = $null
+
+          for ($i = 1; $i -le 20; $i++) {
+            Start-Sleep -Seconds 3
+
+            $status = & $cli status --json 2>$null
+
+            if ($LASTEXITCODE -eq 0 -and $status) {
+              try {
+                $data = $status | ConvertFrom-Json
+
+                Write-Host "Tentativa $i - Backend: $($data.BackendState)"
+
+                if ($data.BackendState -eq "Running") {
+                  $ip = & $cli ip -4 2>$null
+
+                  if ($ip) {
+                    $connected = $true
+                    break
+                  }
+                }
+              } catch {
+                Write-Host "Não foi possível interpretar o status."
+              }
+            } else {
+              Write-Host "Tentativa $i - Backend ainda indisponível."
+            }
+          }
+
+          Write-Host "=== DIAGNÓSTICO FINAL ==="
+          & $cli status
+
+          Write-Host "=== PROCESSOS ==="
+          Get-Process tailscale* -ErrorAction SilentlyContinue |
+            Select-Object Id, ProcessName, StartTime
+
+          if (-not $connected) {
+            Write-Host "=== LOGS DO DAEMON ==="
+
+            $logDir = "$env:RUNNER_TEMP\tailscale-debug"
+            New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+
+            $daemonLog = "$logDir\daemon.log"
+            $daemonErr = "$logDir\daemon-error.log"
+
+            $logProcess = Start-Process `
+              -FilePath $cli `
+              -ArgumentList "debug daemon-logs" `
+              -PassThru `
+              -NoNewWindow `
+              -RedirectStandardOutput $daemonLog `
+              -RedirectStandardError $daemonErr
+
+            Start-Sleep -Seconds 15
+
+            if (-not $logProcess.HasExited) {
+              Stop-Process -Id $logProcess.Id -Force
+            }
+
+            if (Test-Path $daemonLog) {
+              Get-Content $daemonLog -Tail 100
+            }
+
+            if (Test-Path $daemonErr) {
+              Get-Content $daemonErr -Tail 50
+            }
+
+            Write-Host "=== LOGS LOCAIS ==="
+
+            $localLogs = "C:\ProgramData\Tailscale\Logs"
+
+            if (Test-Path $localLogs) {
+              Get-ChildItem $localLogs -File |
+                Sort-Object LastWriteTime -Descending |
+                Select-Object -First 5 Name, Length, LastWriteTime
+            }
+
+            throw "Tailscale não estabeleceu conexão em 60 segundos."
+          }
+
+          Write-Host "=== CONEXÃO ESTABELECIDA ==="
+          Write-Host "IP Tailscale: $ip"
+          Write-Host "Usuário RDP: Bullet"
+
+          @"
+          ## RDP conectado
+
+          - IP: $ip
+          - Usuário: Bullet
+          - Tailscale: Running
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Manter sessão ativa
+        shell: pwsh
+        run: |
+          $minutes = 60
+
+          try {
+            $minutes = [int]"${{ inputs.runtime_minutes }}"
+          } catch {
+            $minutes = 60
+          }
+
+          $minutes = [Math]::Max(5, [Math]::Min(350, $minutes))
+
+          Write-Host "Sessão ativa por $minutes minutos."
+
+          Start-Sleep -Seconds ($minutes * 60)
