@@ -1,0 +1,127 @@
+
+name: Windows RDP ARM64
+
+on:
+  workflow_dispatch:
+    inputs:
+      runtime_minutes:
+        description: "Tempo de execução em minutos"
+        required: true
+        default: "60"
+
+jobs:
+  rdp:
+    runs-on: windows-11-arm
+    timeout-minutes: 360
+
+    steps:
+      - name: Configurar RDP
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $password = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+
+          if (-not (Get-LocalUser -Name "Bullet" -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name "Bullet" -Password $password -PasswordNeverExpires
+          } else {
+            Set-LocalUser -Name "Bullet" -Password $password
+          }
+
+          Add-LocalGroupMember -Group "Administrators" -Member "Bullet" -ErrorAction SilentlyContinue
+
+          Set-ItemProperty `
+            "HKLM:\System\CurrentControlSet\Control\Terminal Server" `
+            -Name fDenyTSConnections -Value 0
+
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+          Set-Service TermService -StartupType Automatic
+          Start-Service TermService
+
+      - name: Instalar Tailscale
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $installer = "$env:RUNNER_TEMP\tailscale-setup.exe"
+
+          Invoke-WebRequest `
+            "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" `
+            -OutFile $installer
+
+          $p = Start-Process $installer -ArgumentList "/quiet" -Wait -PassThru
+
+          if ($p.ExitCode -ne 0) {
+            throw "Falha na instalação: $($p.ExitCode)"
+          }
+
+          Start-Service Tailscale
+          Start-Sleep -Seconds 5
+
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" version
+
+      - name: Conectar Tailscale
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if (-not $env:TS_AUTHKEY) {
+            throw "TS_AUTHKEY não configurada."
+          }
+
+          & $ts up `
+            --authkey=$env:TS_AUTHKEY `
+            --hostname=bullet `
+            --accept-routes `
+            --accept-dns=false `
+            --unattended `
+            --timeout=60s
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Falha ao conectar Tailscale."
+          }
+
+          Start-Sleep -Seconds 5
+
+          & $ts status
+
+          $ip = & $ts ip -4
+
+          if ($LASTEXITCODE -ne 0 -or -not $ip) {
+            throw "Tailscale não forneceu IPv4."
+          }
+
+          Write-Host "Tailscale conectado!"
+          Write-Host "IPv4: $ip"
+          Write-Host "Usuário RDP: Bullet"
+
+          @"
+          ## RDP ARM64 conectado
+
+          - IPv4: $ip
+          - Usuário: Bullet
+          - Hostname: bullet
+          - Modo: Unattended
+          "@ | Out-File $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Manter sessão ativa
+        shell: pwsh
+        run: |
+          $minutes = 60
+
+          try {
+            $minutes = [int]"${{ inputs.runtime_minutes }}"
+          } catch {}
+
+          $minutes = [Math]::Max(5, [Math]::Min(350, $minutes))
+
+          Write-Host "Sessão ativa por $minutes minutos."
+
+          Start-Sleep -Seconds ($minutes * 60)
