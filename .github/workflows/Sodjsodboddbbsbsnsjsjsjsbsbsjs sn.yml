@@ -1,0 +1,246 @@
+
+name: Windows RDP ARM64 via Tailscale
+
+on:
+  workflow_dispatch:
+    inputs:
+      runtime_minutes:
+        description: "Tempo de execução em minutos"
+        required: true
+        default: "60"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tailscale-rdp-arm64
+  cancel-in-progress: false
+
+jobs:
+  rdp:
+    runs-on: windows-11-arm
+    timeout-minutes: 360
+
+    steps:
+      - name: Configurar RDP
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "Configure o secret RDP_PASSWORD."
+          }
+
+          $secure = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+
+          if (-not (Get-LocalUser -Name "Bullet" -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name "Bullet" -Password $secure -PasswordNeverExpires
+          } else {
+            Set-LocalUser -Name "Bullet" -Password $secure
+            Enable-LocalUser -Name "Bullet"
+          }
+
+          Add-LocalGroupMember -Group "Administrators" -Member "Bullet" -ErrorAction SilentlyContinue
+
+          Set-ItemProperty `
+            -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" `
+            -Name "fDenyTSConnections" `
+            -Value 0
+
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+          Set-Service -Name TermService -StartupType Automatic
+          Start-Service -Name TermService
+
+          Write-Host "RDP configurado."
+
+      - name: Instalar Tailscale ARM64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $exe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          $installer = "$env:RUNNER_TEMP\tailscale-setup.exe"
+
+          Write-Host "=== ARQUITETURA ==="
+          Get-CimInstance Win32_OperatingSystem |
+            Select-Object Caption, OSArchitecture
+
+          Write-Host "=== BAIXANDO INSTALADOR EXE ==="
+
+          Invoke-WebRequest `
+            -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" `
+            -OutFile $installer
+
+          Write-Host "=== INSTALANDO ==="
+
+          $install = Start-Process `
+            -FilePath $installer `
+            -ArgumentList "/quiet" `
+            -Wait `
+            -PassThru
+
+          Write-Host "Código de instalação: $($install.ExitCode)"
+
+          if (-not (Test-Path $exe)) {
+            throw "Executável do Tailscale não encontrado."
+          }
+
+          Set-Service -Name Tailscale -StartupType Automatic
+          Start-Service Tailscale
+
+          Start-Sleep -Seconds 8
+
+          & $exe version
+
+      - name: Conectar Tailscale e verificar backend
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+            throw "Configure o secret TS_AUTHKEY."
+          }
+
+          Write-Host "=== SERVIÇO ==="
+          Get-Service Tailscale | Format-List Name, Status, StartType
+
+          Write-Host "=== ESTADO ANTERIOR ==="
+          & $ts status
+
+          Write-Host "=== LOGOUT ==="
+          & $ts logout
+
+          Start-Sleep -Seconds 3
+
+          Write-Host "=== AUTENTICANDO ==="
+
+          & $ts up `
+            --authkey=$env:TS_AUTHKEY `
+            --hostname=bullet `
+            --accept-routes `
+            --accept-dns=false
+
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Comando up retornou código $LASTEXITCODE"
+          }
+
+          Write-Host "=== AGUARDANDO BACKEND ==="
+
+          $connected = $false
+          $ip = $null
+          $backend = "Unknown"
+
+          for ($i = 1; $i -le 30; $i++) {
+            Start-Sleep -Seconds 3
+
+            $json = & $ts status --json 2>$null
+
+            if ($LASTEXITCODE -eq 0 -and $json) {
+              try {
+                $data = $json | ConvertFrom-Json
+                $backend = $data.BackendState
+
+                Write-Host "Tentativa $i/30 - Backend: $backend"
+
+                if ($backend -eq "Running") {
+                  $ip = (& $ts ip -4 2>$null | Select-Object -First 1)
+
+                  if ($ip) {
+                    $connected = $true
+                    break
+                  }
+                }
+              } catch {
+                Write-Host "Falha ao interpretar resposta do status."
+              }
+            } else {
+              Write-Host "Tentativa $i/30 - Sem resposta do backend."
+            }
+          }
+
+          Write-Host "=== STATUS FINAL ==="
+          & $ts status
+
+          Write-Host "=== PROCESSOS ==="
+          Get-CimInstance Win32_Process |
+            Where-Object {
+              $_.Name -like "tailscale*"
+            } |
+            Select-Object ProcessId, ParentProcessId, Name, CommandLine
+
+          if (-not $connected) {
+            Write-Host "=== LOGS DO DAEMON ==="
+
+            $log = "$env:RUNNER_TEMP\daemon.log"
+            $err = "$env:RUNNER_TEMP\daemon-error.log"
+
+            $p = Start-Process `
+              -FilePath $ts `
+              -ArgumentList "debug daemon-logs" `
+              -PassThru `
+              -NoNewWindow `
+              -RedirectStandardOutput $log `
+              -RedirectStandardError $err
+
+            Start-Sleep -Seconds 15
+
+            if (-not $p.HasExited) {
+              Stop-Process -Id $p.Id -Force
+            }
+
+            if (Test-Path $log) {
+              Get-Content $log -Tail 100
+            }
+
+            if (Test-Path $err) {
+              Get-Content $err -Tail 50
+            }
+
+            throw "Backend não chegou a Running. Último estado: $backend"
+          }
+
+          Write-Host "=== CONEXÃO ESTABELECIDA ==="
+          Write-Host "Backend: $backend"
+          Write-Host "IPv4: $ip"
+          Write-Host "Usuário RDP: Bullet"
+
+          @"
+          ## RDP ARM64 conectado
+
+          - Backend: $backend
+          - IPv4: $ip
+          - Usuário: Bullet
+          - Hostname: bullet
+          "@ | Out-File $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Manter sessão ativa
+        shell: pwsh
+        run: |
+          $minutes = 60
+
+          try {
+            $minutes = [int]"${{ inputs.runtime_minutes }}"
+          } catch {
+            $minutes = 60
+          }
+
+          $minutes = [Math]::Max(5, [Math]::Min(350, $minutes))
+
+          Write-Host "Mantendo sessão por $minutes minutos."
+
+          $end = (Get-Date).AddMinutes($minutes)
+
+          while ((Get-Date) -lt $end) {
+            $remaining = [Math]::Ceiling(($end - (Get-Date)).TotalMinutes)
+            Write-Host "RDP ativo - $remaining minutos restantes."
+            Start-Sleep -Seconds 60
+          }
